@@ -1,80 +1,82 @@
 import { error } from '@sveltejs/kit';
-import { chromium, type Browser } from 'playwright';
-import { dev } from '$app/environment';
 import type { RequestHandler } from '@sveltejs/kit';
+import { captureWebsiteScreenshot, normalizeTargetUrl } from '$lib/server/screenshot';
 
-let browserInstance: Browser | null = null;
+function parseBoolean(value: unknown): boolean {
+	if (typeof value === 'boolean') return value;
+	if (typeof value === 'string') return value.toLowerCase() === 'true' || value === '1';
+	return false;
+}
 
-async function getBrowser(): Promise<Browser> {
-	if (!browserInstance) {
-		console.log('Launching browser for streaming API');
-		browserInstance = await chromium.launch(!dev ? {
-			executablePath: '/usr/bin/chromium-browser',
-			args: [
-				'--no-sandbox', 
-				'--disable-dev-shm-usage',
-				'--font-render-hinting=none',
-				'--disable-font-subpixel-positioning'
-			]
-		} : {});
-	}
-	return browserInstance;
+function parseOptionalNumber(value: unknown): number | undefined {
+	if (value === null || value === undefined || value === '') return undefined;
+	const num = Number(value);
+	return Number.isFinite(num) ? num : undefined;
 }
 
 export const POST: RequestHandler = async ({ request }) => {
-	const { url: targetUrl } = await request.json();
-	
-	if (!targetUrl) {
+	let body: Record<string, unknown>;
+	try {
+		body = (await request.json()) as Record<string, unknown>;
+	} catch {
+		return error(400, { message: 'Invalid JSON request body' });
+	}
+
+	const rawUrl = typeof body.url === 'string' ? body.url : '';
+	if (!rawUrl) {
 		return error(400, { message: 'URL is required in request body' });
 	}
+
+	let targetUrl: string;
+	try {
+		targetUrl = normalizeTargetUrl(rawUrl);
+	} catch (err) {
+		return error(400, {
+			message: err instanceof Error ? err.message : 'Invalid URL'
+		});
+	}
+
+	const fullPage = parseBoolean(body.fullpage ?? body.fullPage);
+	const width = parseOptionalNumber(body.width);
+	const height = parseOptionalNumber(body.height);
+	const scale = parseOptionalNumber(body.scale);
+	const wait = parseOptionalNumber(body.wait);
 
 	const stream = new ReadableStream({
 		async start(controller) {
 			const encoder = new TextEncoder();
-			
+			const sendEvent = (payload: Record<string, unknown>) => {
+				controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+			};
+
 			try {
-				// 发送开始信号
-				controller.enqueue(encoder.encode('data: {"status":"starting","message":"Launching browser..."}\n\n'));
-				
-				const browser = await getBrowser();
-				const page = await browser.newPage();
-
-				controller.enqueue(encoder.encode('data: {"status":"navigating","message":"Navigating to URL..."}\n\n'));
-
-				await page.setViewportSize({ width: 1920, height: 1280 });
-				await page.goto(targetUrl, {
-					waitUntil: 'networkidle',
-					timeout: 30000,
+				const { buffer, durationMs } = await captureWebsiteScreenshot({
+					url: targetUrl,
+					fullPage,
+					width,
+					height,
+					scale,
+					wait,
+					onProgress: (status, message) => {
+						sendEvent({ status, message });
+					}
 				});
 
-				controller.enqueue(encoder.encode('data: {"status":"capturing","message":"Taking screenshot..."}\n\n'));
-
-				const screenshotBuffer = await page.screenshot({
-					fullPage: false,
-					type: 'png'
-				});
-
-				await page.close();
-
-				// 将图片转换为base64并发送
-				const base64Image = screenshotBuffer.toString('base64');
-				const imageData = {
+				const base64Image = buffer.toString('base64');
+				sendEvent({
 					status: 'completed',
-					message: 'Screenshot captured successfully',
+					message: `Screenshot captured in ${(durationMs / 1000).toFixed(2)}s`,
+					durationMs,
 					imageData: `data:image/png;base64,${base64Image}`,
 					url: targetUrl
-				};
-
-				controller.enqueue(encoder.encode(`data: ${JSON.stringify(imageData)}\n\n`));
-				controller.close();
-
+				});
 			} catch (err) {
-				const errorData = {
+				sendEvent({
 					status: 'error',
 					message: err instanceof Error ? err.message : 'Failed to capture screenshot',
 					url: targetUrl
-				};
-				controller.enqueue(encoder.encode(`data: ${JSON.stringify(errorData)}\n\n`));
+				});
+			} finally {
 				controller.close();
 			}
 		}
@@ -84,7 +86,7 @@ export const POST: RequestHandler = async ({ request }) => {
 		headers: {
 			'Content-Type': 'text/event-stream',
 			'Cache-Control': 'no-cache',
-			'Connection': 'keep-alive',
+			Connection: 'keep-alive',
 			'Access-Control-Allow-Origin': '*',
 			'Access-Control-Allow-Headers': 'Content-Type'
 		}

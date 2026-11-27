@@ -1,18 +1,8 @@
 import { fail } from '@sveltejs/kit';
-import { chromium, type Browser } from 'playwright';
-import { mkdirSync, existsSync } from 'fs';
-import { join } from 'path';
+import { mkdirSync, existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { Actions } from '@sveltejs/kit';
-
-let browserInstance: Browser | null = null;
-
-async function getBrowser(): Promise<Browser> {
-	if (!browserInstance) {
-		console.log('launching browser');
-		browserInstance = await chromium.launch();
-	}
-	return browserInstance;
-}
+import { captureWebsiteScreenshot } from '$lib/server/screenshot';
 
 interface Screenshot {
 	url: string;
@@ -35,53 +25,36 @@ export const actions: Actions = {
 			mkdirSync(screenshotsDir, { recursive: true });
 		}
 
-		const browser = await getBrowser();
-		let screenshots: Screenshot[] = [];
+		const screenshotPromises = urls
+			.filter((url) => url.trim())
+			.map(async (url): Promise<Screenshot> => {
+				const screenshot: Screenshot = {
+					url,
+					success: false
+				};
 
-		try {
-			const screenshotPromises = urls
-				.filter(url => url.trim())
-				.map(async (url): Promise<Screenshot> => {
-					const screenshot: Screenshot = {
+				try {
+					const { buffer } = await captureWebsiteScreenshot({
 						url,
-						success: false
-					};
+						fullPage: false
+					});
 
-					try {
-						const page = await browser.newPage();
+					const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+					const filename = `screenshot-${timestamp}-${Math.random().toString(36).substring(2, 11)}.png`;
+					const filepath = join(screenshotsDir, filename);
 
-						await page.setViewportSize({ width: 1920, height: 1280 });
+					writeFileSync(filepath, buffer);
 
-						await page.goto(url, {
-							waitUntil: 'networkidle',
-							timeout: 30000,
-						});
+					screenshot.success = true;
+					screenshot.filename = filename;
+				} catch (err) {
+					screenshot.error = err instanceof Error ? err.message : 'Unknown error occurred';
+				}
 
-						const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-						const filename = `screenshot-${timestamp}-${Math.random().toString(36).substring(2, 11)}.png`;
-						const filepath = join(screenshotsDir, filename);
+				return screenshot;
+			});
 
-						await page.screenshot({
-							path: filepath,
-							fullPage: false,
-							type: 'png'
-						});
-
-						await page.close();
-
-						screenshot.success = true;
-						screenshot.filename = filename;
-					} catch (error) {
-						screenshot.error = error instanceof Error ? error.message : 'Unknown error occurred';
-					}
-
-					return screenshot;
-				});
-
-			screenshots = await Promise.all(screenshotPromises);
-		} finally {
-			// 不关闭浏览器，保持实例复用
-		}
+		const screenshots = await Promise.all(screenshotPromises);
 
 		return {
 			screenshots
