@@ -1,4 +1,5 @@
-import { getBrowser, normalizeTargetUrl } from '$lib/server/screenshot';
+import { withBrowser } from './browser';
+import { normalizeTargetUrl } from '$lib/server/screenshot';
 
 export type FaviconFormat = 'svg' | 'png' | 'ico' | 'webp' | 'jpeg' | 'gif';
 
@@ -390,7 +391,8 @@ async function fetchManifestCandidates(manifestUrl: string): Promise<RawCandidat
 }
 
 async function discoverCandidatesViaFetch(
-	targetUrl: string
+	targetUrl: string,
+	platform: App.Platform | undefined
 ): Promise<{ finalUrl: string; candidates: RawCandidate[]; manifestHref?: string } | null> {
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
@@ -423,83 +425,85 @@ async function discoverCandidatesViaFetch(
 }
 
 async function discoverCandidatesViaPlaywright(
-	targetUrl: string
+	targetUrl: string,
+	platform: App.Platform | undefined
 ): Promise<{ finalUrl: string; candidates: RawCandidate[]; manifestHref?: string }> {
-	const browser = await getBrowser();
-	const context = await browser.newContext({
-		userAgent: DEFAULT_USER_AGENT,
-		ignoreHTTPSErrors: true
+	return withBrowser(platform, async (browser) => {
+		const context = await browser.newContext({
+			userAgent: DEFAULT_USER_AGENT,
+			ignoreHTTPSErrors: true
+		});
+
+		try {
+			const page = await context.newPage();
+			await page.route('**/*', (route) => {
+				const type = route.request().resourceType();
+				if (type === 'document' || type === 'script') {
+					return route.continue();
+				}
+				return route.abort();
+			});
+
+			await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 12000 });
+			const finalUrl = page.url() || targetUrl;
+
+			const extracted = await page.evaluate(() => {
+				const links = Array.from(document.querySelectorAll('link[rel][href]'));
+				const candidates: Array<{ href: string; rel: string; type?: string; sizes?: string }> = [];
+				let manifestHref: string | undefined;
+
+				for (const link of links) {
+					const rel = (link.getAttribute('rel') || '').toLowerCase().trim();
+					const href = (link.getAttribute('href') || '').trim();
+					if (!rel || !href) continue;
+
+					if (rel === 'manifest' && !manifestHref) {
+						manifestHref = href;
+						continue;
+					}
+
+					const tokens = rel.split(/\s+/);
+					if (
+						tokens.includes('icon') ||
+						tokens.includes('apple-touch-icon') ||
+						tokens.includes('apple-touch-icon-precomposed') ||
+						tokens.includes('mask-icon') ||
+						tokens.includes('fluid-icon')
+					) {
+						candidates.push({
+							href,
+							rel,
+							type: link.getAttribute('type') || undefined,
+							sizes: link.getAttribute('sizes') || undefined
+						});
+					}
+				}
+
+				return { candidates, manifestHref };
+			});
+
+			return {
+				finalUrl,
+				candidates: extracted.candidates,
+				manifestHref: extracted.manifestHref
+			};
+		} finally {
+			await context.close().catch(() => {});
+		}
 	});
-
-	try {
-		const page = await context.newPage();
-		await page.route('**/*', (route) => {
-			const type = route.request().resourceType();
-			if (type === 'document' || type === 'script') {
-				return route.continue();
-			}
-			return route.abort();
-		});
-
-		await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 12000 });
-		const finalUrl = page.url() || targetUrl;
-
-		const extracted = await page.evaluate(() => {
-			const links = Array.from(document.querySelectorAll('link[rel][href]'));
-			const candidates: Array<{ href: string; rel: string; type?: string; sizes?: string }> = [];
-			let manifestHref: string | undefined;
-
-			for (const link of links) {
-				const rel = (link.getAttribute('rel') || '').toLowerCase().trim();
-				const href = (link.getAttribute('href') || '').trim();
-				if (!rel || !href) continue;
-
-				if (rel === 'manifest' && !manifestHref) {
-					manifestHref = href;
-					continue;
-				}
-
-				const tokens = rel.split(/\s+/);
-				if (
-					tokens.includes('icon') ||
-					tokens.includes('apple-touch-icon') ||
-					tokens.includes('apple-touch-icon-precomposed') ||
-					tokens.includes('mask-icon') ||
-					tokens.includes('fluid-icon')
-				) {
-					candidates.push({
-						href,
-						rel,
-						type: link.getAttribute('type') || undefined,
-						sizes: link.getAttribute('sizes') || undefined
-					});
-				}
-			}
-
-			return { candidates, manifestHref };
-		});
-
-		return {
-			finalUrl,
-			candidates: extracted.candidates,
-			manifestHref: extracted.manifestHref
-		};
-	} finally {
-		await context.close().catch(() => {});
-	}
 }
 
-export async function extractWebsiteFavicons(rawUrl: string): Promise<FaviconExtractionResult> {
+export async function extractWebsiteFavicons(rawUrl: string, platform: App.Platform | undefined): Promise<FaviconExtractionResult> {
 	const startedAt = Date.now();
 	const targetUrl = normalizeTargetUrl(rawUrl);
 
 	// Fast path: direct HTML fetch (usually ~150-400ms)
 	let discovered = await discoverCandidatesViaFetch(targetUrl);
 
-	// Fallback to shared Playwright browser if HTML fetch failed or was blocked (e.g. WAF / JS-only SPA)
+	// Fallback to request-scoped Playwright browser if HTML fetch failed or was blocked (e.g. WAF / JS-only SPA)
 	if (!discovered) {
 		try {
-			discovered = await discoverCandidatesViaPlaywright(targetUrl);
+			discovered = await discoverCandidatesViaPlaywright(targetUrl, platform);
 		} catch {
 			discovered = { finalUrl: targetUrl, candidates: [] };
 		}

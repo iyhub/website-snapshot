@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { getApiClient } from "$lib/api-client";
+	const apiFetch = getApiClient();
 	import { onDestroy } from "svelte";
 	import downloadSimple from "$lib/assets/download-simple.svg";
 	import {
@@ -206,7 +208,7 @@
 		faviconCopyState = "idle";
 
 		try {
-			const res = await fetch(
+			const res = await apiFetch(
 				`/api/favicon?url=${encodeURIComponent(targetUrl)}`,
 			);
 			if (!res.ok) {
@@ -252,7 +254,7 @@
 				params.set("wait", String(extraWait));
 			}
 
-			const response = await fetch(`/api/screenshot?${params.toString()}`);
+			const response = await apiFetch(`/api/screenshot?${params.toString()}`);
 
 			if (!response.ok) {
 				let message = `HTTP error! status: ${response.status}`;

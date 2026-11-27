@@ -1,6 +1,5 @@
-import { existsSync } from 'node:fs';
-import { chromium, type Browser, type Page, type Request } from 'playwright';
-import { dev } from '$app/environment';
+import type { Browser, Page, Request } from '@cloudflare/playwright';
+import { withBrowser } from './browser';
 
 export interface ScreenshotOptions {
 	url: string;
@@ -81,155 +80,6 @@ const ESSENTIAL_RESOURCE_TYPES = new Set([
 	'fetch',
 	'xhr'
 ]);
-
-const COMMON_CHROMIUM_ARGS = [
-	'--disable-extensions',
-	'--disable-background-networking',
-	'--disable-background-timer-throttling',
-	'--disable-renderer-backgrounding',
-	'--disable-backgrounding-occluded-windows',
-	'--disable-sync',
-	'--disable-translate',
-	'--disable-default-apps',
-	'--disable-component-update',
-	'--metrics-recording-only',
-	'--mute-audio',
-	'--no-first-run'
-];
-
-const LINUX_CHROMIUM_ARGS = [
-	'--no-sandbox',
-	'--disable-setuid-sandbox',
-	'--disable-dev-shm-usage',
-	'--font-render-hinting=none',
-	'--disable-font-subpixel-positioning'
-];
-
-let browserInstance: Browser | null = null;
-let browserLaunchPromise: Promise<Browser> | null = null;
-let directBrowserInstance: Browser | null = null;
-let directBrowserLaunchPromise: Promise<Browser> | null = null;
-let cleanupRegistered = false;
-
-function buildChromiumArgs(disableProxy = false): string[] {
-	const args = [...COMMON_CHROMIUM_ARGS];
-	if (process.platform === 'linux') {
-		args.push(...LINUX_CHROMIUM_ARGS);
-	}
-	if (disableProxy || process.env.SCREENSHOT_NO_PROXY === 'true') {
-		args.push('--no-proxy-server');
-	}
-	return args;
-}
-
-function resolveExecutablePath(): string | undefined {
-	if (process.env.CHROMIUM_EXECUTABLE_PATH && existsSync(process.env.CHROMIUM_EXECUTABLE_PATH)) {
-		return process.env.CHROMIUM_EXECUTABLE_PATH;
-	}
-	if (!dev && existsSync('/usr/bin/chromium-browser')) {
-		return '/usr/bin/chromium-browser';
-	}
-	return undefined;
-}
-
-function registerProcessCleanup() {
-	if (cleanupRegistered) return;
-	cleanupRegistered = true;
-
-	const shutdown = async () => {
-		const instances = [browserInstance, directBrowserInstance].filter(Boolean) as Browser[];
-		browserInstance = null;
-		directBrowserInstance = null;
-		await Promise.all(instances.map((b) => b.close().catch(() => {})));
-	};
-
-	process.once('SIGINT', () => {
-		void shutdown();
-	});
-	process.once('SIGTERM', () => {
-		void shutdown();
-	});
-}
-
-async function launchManagedBrowser(disableProxy = false): Promise<Browser> {
-	registerProcessCleanup();
-	const executablePath = resolveExecutablePath();
-	const customProxy = !disableProxy ? process.env.SCREENSHOT_PROXY?.trim() : undefined;
-
-	return chromium.launch({
-		headless: true,
-		...(executablePath ? { executablePath } : {}),
-		...(customProxy ? { proxy: { server: customProxy } } : {}),
-		args: buildChromiumArgs(disableProxy)
-	});
-}
-
-export async function getBrowser(): Promise<Browser> {
-	if (browserInstance?.isConnected()) {
-		return browserInstance;
-	}
-
-	if (browserLaunchPromise) {
-		return browserLaunchPromise;
-	}
-
-	browserLaunchPromise = launchManagedBrowser(false)
-		.then((browser) => {
-			browserInstance = browser;
-			browser.on('disconnected', () => {
-				if (browserInstance === browser) {
-					browserInstance = null;
-				}
-			});
-			return browser;
-		})
-		.finally(() => {
-			browserLaunchPromise = null;
-		});
-
-	return browserLaunchPromise;
-}
-
-async function getDirectBrowser(): Promise<Browser> {
-	if (directBrowserInstance?.isConnected()) {
-		return directBrowserInstance;
-	}
-
-	if (directBrowserLaunchPromise) {
-		return directBrowserLaunchPromise;
-	}
-
-	directBrowserLaunchPromise = launchManagedBrowser(true)
-		.then((browser) => {
-			directBrowserInstance = browser;
-			browser.on('disconnected', () => {
-				if (directBrowserInstance === browser) {
-					directBrowserInstance = null;
-				}
-			});
-			return browser;
-		})
-		.finally(() => {
-			directBrowserLaunchPromise = null;
-		});
-
-	return directBrowserLaunchPromise;
-}
-
-function isProxyTunnelError(err: unknown): boolean {
-	const msg = err instanceof Error ? err.message : String(err);
-	return (
-		msg.includes('ERR_TUNNEL_CONNECTION_FAILED') ||
-		msg.includes('ERR_PROXY_CONNECTION_FAILED') ||
-		msg.includes('ERR_SOCKS_CONNECTION_FAILED')
-	);
-}
-
-export function warmupBrowser(): void {
-	getBrowser().catch((err) => {
-		console.warn('Browser warmup failed (will retry on demand):', err);
-	});
-}
 
 export function normalizeTargetUrl(rawUrl: string): string {
 	const trimmed = rawUrl.trim();
@@ -647,7 +497,8 @@ async function captureWithBrowser(
 }
 
 export async function captureWebsiteScreenshot(
-	options: ScreenshotOptions
+	options: ScreenshotOptions,
+	platform: App.Platform | undefined
 ): Promise<ScreenshotResult> {
 	const startedAt = Date.now();
 	const targetUrl = normalizeTargetUrl(options.url);
@@ -672,37 +523,5 @@ export async function captureWebsiteScreenshot(
 	};
 
 	notify?.('starting', 'Preparing browser...');
-	const browser = await getBrowser();
-
-	try {
-		return await captureWithBrowser(browser, params);
-	} catch (firstErr) {
-		if (!isProxyTunnelError(firstErr)) {
-			throw firstErr;
-		}
-
-		// 1. Retry once through the default/proxy browser (handles transient VPN/proxy CONNECT drops)
-		console.warn('Proxy tunnel failed, retrying once:', firstErr);
-		await sleep(300);
-		try {
-			return await captureWithBrowser(browser, params);
-		} catch (retryErr) {
-			if (!isProxyTunnelError(retryErr) || process.env.SCREENSHOT_NO_PROXY === 'true') {
-				throw retryErr;
-			}
-
-			// 2. Fallback to a direct (no-proxy) browser in case system/env proxy is stale or unreachable
-			console.warn('Proxy retry failed, falling back to direct connection:', retryErr);
-			notify?.('navigating', 'Proxy tunnel failed, retrying direct connection...');
-			try {
-				const directBrowser = await getDirectBrowser();
-				return await captureWithBrowser(directBrowser, params);
-			} catch (directErr) {
-				console.error('Direct fallback also failed:', directErr);
-				throw new Error(
-					`Proxy tunnel connection failed (ERR_TUNNEL_CONNECTION_FAILED) and direct connection could not reach ${targetUrl}. Please check your local proxy/VPN or set SCREENSHOT_NO_PROXY=true.`
-				);
-			}
-		}
-	}
+	return withBrowser(platform, (browser) => captureWithBrowser(browser, params));
 }

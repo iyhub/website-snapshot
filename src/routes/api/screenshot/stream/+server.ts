@@ -14,7 +14,7 @@ function parseOptionalNumber(value: unknown): number | undefined {
 	return Number.isFinite(num) ? num : undefined;
 }
 
-export const POST: RequestHandler = async ({ request }) => {
+export const POST: RequestHandler = async ({ request, platform }) => {
 	let body: Record<string, unknown>;
 	try {
 		body = (await request.json()) as Record<string, unknown>;
@@ -42,10 +42,12 @@ export const POST: RequestHandler = async ({ request }) => {
 	const scale = parseOptionalNumber(body.scale);
 	const wait = parseOptionalNumber(body.wait);
 
+	let cancelled = false;
 	const stream = new ReadableStream({
 		async start(controller) {
 			const encoder = new TextEncoder();
 			const sendEvent = (payload: Record<string, unknown>) => {
+				if (cancelled) return;
 				controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
 			};
 
@@ -60,7 +62,7 @@ export const POST: RequestHandler = async ({ request }) => {
 					onProgress: (status, message) => {
 						sendEvent({ status, message });
 					}
-				});
+				}, platform);
 
 				const base64Image = buffer.toString('base64');
 				sendEvent({
@@ -77,8 +79,11 @@ export const POST: RequestHandler = async ({ request }) => {
 					url: targetUrl
 				});
 			} finally {
-				controller.close();
+				if (!cancelled) controller.close();
 			}
+		},
+		cancel() {
+			cancelled = true;
 		}
 	});
 
@@ -87,8 +92,9 @@ export const POST: RequestHandler = async ({ request }) => {
 			'Content-Type': 'text/event-stream',
 			'Cache-Control': 'no-cache',
 			Connection: 'keep-alive',
-			'Access-Control-Allow-Origin': '*',
-			'Access-Control-Allow-Headers': 'Content-Type'
+		},
+		cancel() {
+			cancelled = true;
 		}
 	});
 };

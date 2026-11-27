@@ -3,7 +3,7 @@ import type { RequestHandler } from '@sveltejs/kit';
 import { extractWebsiteFavicons } from '$lib/server/favicon';
 import { normalizeTargetUrl } from '$lib/server/screenshot';
 
-export const GET: RequestHandler = async ({ url: requestUrl }) => {
+export const GET: RequestHandler = async ({ url: requestUrl, platform }) => {
 	const rawTarget = requestUrl.searchParams.get('url');
 	const rawMode = requestUrl.searchParams.get('raw') === 'true';
 	const preferredFormat = requestUrl.searchParams.get('format')?.toLowerCase();
@@ -21,7 +21,7 @@ export const GET: RequestHandler = async ({ url: requestUrl }) => {
 	}
 
 	try {
-		const result = await extractWebsiteFavicons(rawTarget);
+		const result = await extractWebsiteFavicons(rawTarget, platform);
 
 		if (rawMode) {
 			const selected = preferredFormat

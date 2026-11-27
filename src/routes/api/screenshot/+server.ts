@@ -29,7 +29,7 @@ function buildImageResponse(buffer: Buffer, durationMs: number): Response {
 	});
 }
 
-async function handleScreenshot(options: ScreenshotOptions): Promise<Response> {
+async function handleScreenshot(options: ScreenshotOptions, platform: App.Platform | undefined): Promise<Response> {
 	try {
 		normalizeTargetUrl(options.url);
 	} catch (err) {
@@ -39,7 +39,7 @@ async function handleScreenshot(options: ScreenshotOptions): Promise<Response> {
 	}
 
 	try {
-		const { buffer, durationMs } = await captureWebsiteScreenshot(options);
+		const { buffer, durationMs } = await captureWebsiteScreenshot(options, platform);
 		return buildImageResponse(buffer, durationMs);
 	} catch (err) {
 		console.error('Screenshot error:', err);
@@ -49,7 +49,7 @@ async function handleScreenshot(options: ScreenshotOptions): Promise<Response> {
 	}
 }
 
-export const GET: RequestHandler = async ({ url: requestUrl }) => {
+export const GET: RequestHandler = async ({ url: requestUrl, platform }) => {
 	const targetUrl = requestUrl.searchParams.get('url');
 
 	if (!targetUrl) {
@@ -63,10 +63,10 @@ export const GET: RequestHandler = async ({ url: requestUrl }) => {
 		height: parseOptionalNumber(requestUrl.searchParams.get('height')),
 		scale: parseOptionalNumber(requestUrl.searchParams.get('scale')),
 		wait: parseOptionalNumber(requestUrl.searchParams.get('wait'))
-	});
+	}, platform);
 };
 
-export const POST: RequestHandler = async ({ request }) => {
+export const POST: RequestHandler = async ({ request, platform }) => {
 	let body: Record<string, unknown>;
 	try {
 		body = (await request.json()) as Record<string, unknown>;
@@ -86,5 +86,5 @@ export const POST: RequestHandler = async ({ request }) => {
 		height: parseOptionalNumber(body.height),
 		scale: parseOptionalNumber(body.scale),
 		wait: parseOptionalNumber(body.wait)
-	});
+	}, platform);
 };

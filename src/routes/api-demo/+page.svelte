@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { getApiClient } from "$lib/api-client";
+	const apiFetch = getApiClient();
 	import { onDestroy } from "svelte";
 	import { copyImageToClipboard } from "$lib/utils/clipboard";
 	import {
@@ -132,7 +134,7 @@
 		progress = "Starting...";
 
 		try {
-			const response = await fetch("/api/screenshot/stream", {
+			const response = await apiFetch("/api/screenshot/stream", {
 				method: "POST",
 				headers: {
 					"Content-Type": "application/json",
@@ -195,7 +197,7 @@
 		progress = "Taking screenshot...";
 
 		try {
-			const response = await fetch(
+			const response = await apiFetch(
 				`/api/screenshot?url=${encodeURIComponent(url)}`,
 			);
 
